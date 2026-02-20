@@ -1,0 +1,10 @@
+[package]
+name = "pqinfo"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+parquet = { version = "54", features = ["async"] }
+arrow = { version = "54" }
+clap = { version = "4", features = ["derive"] }
+humansize = "2"
