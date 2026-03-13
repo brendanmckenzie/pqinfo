@@ -1,3 +1,7 @@
+mod format;
+mod stats;
+
+use std::collections::HashSet;
 use std::fs::File;
 use std::path::PathBuf;
 
@@ -5,13 +9,28 @@ use arrow::util::display::{ArrayFormatter, FormatOptions};
 use clap::Parser;
 use humansize::{DECIMAL, format_size};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use parquet::basic::{LogicalType, TimeUnit};
+use parquet::basic::LogicalType;
 use parquet::file::metadata::ParquetMetaData;
 use parquet::file::reader::{FileReader, SerializedFileReader};
-use parquet::schema::types::Type;
+use parquet::file::statistics::Statistics;
+
+use format::{format_field_type, format_int64_stat};
+use stats::aggregate_stats;
 
 #[derive(Parser)]
-#[command(name = "pqinfo", about = "Display information about a Parquet file")]
+#[command(
+    name = "pqinfo",
+    about = "Display information about a Parquet file",
+    after_help = "EXAMPLES:
+    pqinfo data.parquet
+    pqinfo data.parquet --sample 5
+    pqinfo data.parquet --sample 5 --transpose
+    pqinfo data.parquet --stats
+    pqinfo data.parquet --stats col1,col2
+
+NOTE: When filtering --stats columns, the file path must come before --stats,
+otherwise the column names may be parsed as positional arguments."
+)]
 struct Args {
     /// Path to the Parquet file
     file: PathBuf,
@@ -23,51 +42,13 @@ struct Args {
     /// Transpose the sample output (columns as rows, one record per block)
     #[arg(short, long, requires = "sample")]
     transpose: bool,
-}
 
-fn format_logical_type(lt: &LogicalType) -> String {
-    match lt {
-        LogicalType::String => "STRING".to_string(),
-        LogicalType::Map => "MAP".to_string(),
-        LogicalType::List => "LIST".to_string(),
-        LogicalType::Enum => "ENUM".to_string(),
-        LogicalType::Decimal { scale, precision } => format!("DECIMAL({},{})", precision, scale),
-        LogicalType::Date => "DATE".to_string(),
-        LogicalType::Time { is_adjusted_to_u_t_c, unit } => {
-            let u = match unit {
-                TimeUnit::MILLIS(_) => "MILLIS",
-                TimeUnit::MICROS(_) => "MICROS",
-                TimeUnit::NANOS(_) => "NANOS",
-            };
-            let tz = if *is_adjusted_to_u_t_c { "UTC" } else { "LOCAL" };
-            format!("TIME({},{})", u, tz)
-        }
-        LogicalType::Timestamp { is_adjusted_to_u_t_c, unit } => {
-            let u = match unit {
-                TimeUnit::MILLIS(_) => "MILLIS",
-                TimeUnit::MICROS(_) => "MICROS",
-                TimeUnit::NANOS(_) => "NANOS",
-            };
-            let tz = if *is_adjusted_to_u_t_c { "UTC" } else { "LOCAL" };
-            format!("TIMESTAMP({},{})", u, tz)
-        }
-        LogicalType::Integer { bit_width, is_signed } => {
-            format!("INT({},{})", bit_width, if *is_signed { "signed" } else { "unsigned" })
-        }
-        LogicalType::Json => "JSON".to_string(),
-        LogicalType::Bson => "BSON".to_string(),
-        LogicalType::Uuid => "UUID".to_string(),
-        LogicalType::Float16 => "FLOAT16".to_string(),
-        LogicalType::Unknown => "UNKNOWN".to_string(),
-    }
-}
-
-fn format_field_type(field: &Type) -> String {
-    let physical = field.get_physical_type().to_string();
-    match field.get_basic_info().logical_type() {
-        Some(lt) => format!("{} [{}]", physical, format_logical_type(&lt)),
-        None => physical,
-    }
+    /// Show min/max/null statistics aggregated across all row groups.
+    /// Use alone to show all columns, or pass comma-separated names to filter:
+    ///   pqinfo <file> --stats
+    ///   pqinfo <file> --stats col1,col2
+    #[arg(long = "stats", value_name = "COLUMNS", num_args = 0.., value_delimiter = ',')]
+    stats_columns: Option<Vec<String>>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -125,7 +106,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let uncompressed = format_size(col.uncompressed_size() as u64, DECIMAL);
             let encoding: Vec<String> = col
                 .encodings()
-                .iter()
                 .map(|e| format!("{:?}", e))
                 .collect();
             println!(
@@ -155,6 +135,89 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!();
     }
 
+    // ── Min/max statistics ──────────────────────────────────────────────────
+    if let Some(ref filter_cols) = args.stats_columns {
+        let filter: Option<HashSet<&str>> = if filter_cols.is_empty() {
+            None // show all
+        } else {
+            Some(filter_cols.iter().map(|s| s.as_str()).collect())
+        };
+
+        let num_cols = row_groups.first().map(|rg| rg.num_columns()).unwrap_or(0);
+
+        let col_names: Vec<String> = row_groups.first().map(|rg| {
+            rg.columns().iter().map(|c| c.column_path().string()).collect()
+        }).unwrap_or_default();
+
+        let label = if row_groups.len() == 1 {
+            "Min/max statistics (1 row group)".to_string()
+        } else {
+            format!("Min/max statistics (aggregated across {} row groups)", row_groups.len())
+        };
+        println!("{}", label);
+        println!("{}", "─".repeat(80));
+
+        let name_w = 28usize;
+        let val_w = 24usize;
+        println!(
+            "  {:<name_w$}  {:<val_w$}  {:<val_w$}  {}",
+            "Column", "Min", "Max", "Nulls",
+            name_w = name_w, val_w = val_w
+        );
+        println!("  {}", "─".repeat(name_w + val_w * 2 + 12));
+
+        for col_idx in 0..num_cols {
+            let col_name = col_names.get(col_idx).map(|s| s.as_str()).unwrap_or("");
+
+            if let Some(ref f) = filter {
+                if !f.contains(col_name) {
+                    continue;
+                }
+            }
+
+            let stats_list: Vec<Statistics> = row_groups
+                .iter()
+                .filter_map(|rg| rg.column(col_idx).statistics().cloned())
+                .collect();
+
+            if stats_list.is_empty() {
+                println!(
+                    "  {:<name_w$}  {:<val_w$}  {:<val_w$}  (no statistics)",
+                    col_name, "—", "—",
+                    name_w = name_w, val_w = val_w
+                );
+                continue;
+            }
+
+            let (min_str, max_str, null_count, _) = aggregate_stats(&stats_list);
+
+            // Apply temporal formatting if the schema field has a relevant logical type
+            let logical_type = schema.get_fields().get(col_idx)
+                .and_then(|f| f.get_basic_info().logical_type_ref());
+            let (min_str, max_str) = match &logical_type {
+                Some(lt @ (LogicalType::Timestamp { .. } | LogicalType::Date | LogicalType::Time { .. })) => (
+                    format_int64_stat(&min_str, lt),
+                    format_int64_stat(&max_str, lt),
+                ),
+                _ => (min_str, max_str),
+            };
+
+            let truncate = |s: String, w: usize| -> String {
+                if s.len() > w { format!("{}…", &s[..w - 1]) } else { s }
+            };
+
+            println!(
+                "  {:<name_w$}  {:<val_w$}  {:<val_w$}  {}",
+                col_name,
+                truncate(min_str, val_w),
+                truncate(max_str, val_w),
+                null_count,
+                name_w = name_w, val_w = val_w
+            );
+        }
+        println!();
+    }
+
     // ── Data sample ─────────────────────────────────────────────────────────
     if let Some(n) = args.sample {
         let n = n.max(1);
@@ -179,21 +242,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .collect::<Result<_, _>>()?;
 
             if args.transpose {
-                let col_name_width = schema
-                    .fields()
-                    .iter()
-                    .map(|f| f.name().len())
-                    .max()
-                    .unwrap_or(10);
+                let col_name_width = schema.fields().iter().map(|f| f.name().len()).max().unwrap_or(10);
 
                 for row in 0..num_rows {
                     println!("  Row {}", row);
                     println!("  {}", "─".repeat(60));
                     for (col_idx, formatter) in formatters.iter().enumerate() {
-                        let name = schema.field(col_idx).name();
                         println!(
                             "  {:<width$}  {}",
-                            name,
+                            schema.field(col_idx).name(),
                             formatter.value(row),
                             width = col_name_width
                         );
@@ -202,17 +259,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             } else {
                 let col_width = 20usize;
-                let header: Vec<String> = schema
-                    .fields()
-                    .iter()
+                let header: Vec<String> = schema.fields().iter()
                     .map(|f| format!("{:<width$}", f.name(), width = col_width))
                     .collect();
                 println!("  {}", header.join(" │ "));
                 println!("  {}", "─".repeat((col_width + 3) * num_cols));
 
                 for row in 0..num_rows {
-                    let values: Vec<String> = formatters
-                        .iter()
+                    let values: Vec<String> = formatters.iter()
                         .map(|f| format!("{:<width$}", f.value(row), width = col_width))
                         .collect();
                     println!("  {}", values.join(" │ "));
