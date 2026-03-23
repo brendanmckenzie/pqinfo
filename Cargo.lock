@@ -961,6 +961,7 @@ dependencies = [
  "clap",
  "humansize",
  "parquet",
+ "serde_json",
 ]
 
 [[package]]
